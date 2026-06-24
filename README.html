@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>听歌识曲 · 使用说明</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         background: #f7f7f5; color: #222; font-size: 14px; line-height: 1.7; padding: 32px 20px; }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 22px; font-weight: 500; margin-bottom: 6px; }
+  .sub { color: #666; font-size: 13px; margin-bottom: 32px; }
+  h2 { font-size: 15px; font-weight: 500; margin: 28px 0 10px; padding-left: 10px;
+       border-left: 3px solid #5259d9; }
+  p { margin-bottom: 10px; }
+  code { background: #efefec; border-radius: 4px; padding: 1px 6px; font-family: monospace; font-size: 13px; }
+  pre { background: #1e1e1e; color: #d4d4d4; border-radius: 8px; padding: 16px 20px;
+        font-size: 13px; line-height: 1.6; overflow-x: auto; margin-bottom: 12px; }
+  .step { display: flex; gap: 14px; align-items: flex-start; margin-bottom: 16px; }
+  .num  { min-width: 28px; height: 28px; border-radius: 50%; background: #5259d9;
+          color: #fff; font-size: 13px; font-weight: 500; display: flex;
+          align-items: center; justify-content: center; margin-top: 1px; }
+  .step-body { flex: 1; }
+  .step-body strong { font-weight: 500; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 10px; }
+  th { background: #efefec; font-weight: 500; padding: 7px 10px; text-align: left; }
+  td { padding: 7px 10px; border-bottom: 1px solid #e8e8e5; vertical-align: top; }
+  .tag { display: inline-block; background: #e8f0fe; color: #3c5ab4; border-radius: 4px;
+         padding: 1px 8px; font-size: 12px; margin-right: 4px; }
+  .note { background: #fff9e6; border: 1px solid #f5d76e; border-radius: 8px;
+          padding: 12px 16px; margin: 14px 0; font-size: 13px; }
+  .highlight { background: #e6f7e6; border: 1px solid #83d483; border-radius: 8px;
+               padding: 12px 16px; margin: 14px 0; font-size: 13px; }
+  .file-tree { background: #1e1e1e; color: #abb2bf; border-radius: 8px; padding: 16px 20px;
+               font-family: monospace; font-size: 13px; line-height: 1.9; }
+  .new-badge { display: inline-block; background: #ff6b6b; color: #fff; border-radius: 3px;
+               padding: 1px 6px; font-size: 11px; margin-left: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>听歌识曲 — 后台静默程序 v5.0 <span class="new-badge">NEW</span></h1>
+  <p class="sub">游戏时自动识别正在播放的音乐 + 可视化日志窗口实时查看、复制、删除</p>
+
+  <div class="highlight">
+    <strong>一键启动：</strong> 只需双击 <code>启动.bat</code>，程序自动完成所有检测和安装。
+  </div>
+
+  <h2>文件结构</h2>
+  <div class="file-tree">
+    <span style="color:#e5c07b">music_detector/</span><br>
+    &nbsp;&nbsp;<span style="color:#61afef">启动.bat</span>           <span style="color:#7d8799"># ★ 主入口：一键启动</span><br>
+    &nbsp;&nbsp;<span style="color:#98c379">2_start.bat</span>        <span style="color:#7d8799"># 快速启动（跳过检测）</span><br>
+    &nbsp;&nbsp;<span style="color:#98c379">launcher.py</span>        <span style="color:#7d8799"># 启动器引擎</span><br>
+    &nbsp;&nbsp;<span style="color:#98c379">music_detector.py</span>  <span style="color:#7d8799"># 核心程序 + GUI</span><br>
+    &nbsp;&nbsp;<span style="color:#98c379">music_log.txt</span>      <span style="color:#7d8799"># 识曲结果日志</span><br>
+    &nbsp;&nbsp;<span style="color:#98c379">runtime_log.txt</span>    <span style="color:#7d8799"># 运行日志（内部）</span><br>
+    &nbsp;&nbsp;<span style="color:#98c379">device_config.json</span>  <span style="color:#7d8799"># 设备偏好</span>
+  </div>
+
+  <h2>快速上手</h2>
+
+  <div class="step">
+    <div class="num">1</div>
+    <div class="step-body">
+      <strong>双击 <code>启动.bat</code></strong><br>
+      自动检测 Python → 安装依赖 → 启动。出现托盘图标 + 可视化窗口 = 运行成功。
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="num">2</div>
+    <div class="step-body">
+      <strong>打开游戏和网易云音乐</strong><br>
+      程序在后台自动识别系统播放的音乐，结果实时显示在日志窗口中。
+    </div>
+  </div>
+
+  <h2>可视化日志窗口 <span class="new-badge">v5.0</span></h2>
+  <p>启动后自动打开的双标签页窗口：</p>
+  <table>
+    <tr><th>标签页</th><th>内容</th><th>操作</th></tr>
+    <tr>
+      <td>识曲结果</td>
+      <td>所有识别到的歌曲，含时间、歌手、专辑</td>
+      <td>每条可 <strong>复制</strong>（到剪贴板）或 <strong>删除</strong></td>
+    </tr>
+    <tr>
+      <td>运行日志</td>
+      <td>程序内部运行状态（录音、识曲、错误）</td>
+      <td>仅供排错参考，自动滚动</td>
+    </tr>
+  </table>
+  <p>关闭窗口 = 隐藏到后台。托盘菜单「显示日志窗口」可随时重新打开。</p>
+
+  <h2>托盘菜单（右键）</h2>
+  <table>
+    <tr><th>菜单项</th><th>说明</th></tr>
+    <tr><td>监听设备 ▸</td><td>展开选择内录设备，支持热插拔刷新</td></tr>
+    <tr><td>暂停识曲 / 继续识曲</td><td>临时停止/恢复，图标颜色变化</td></tr>
+    <tr><td>显示日志窗口</td><td>打开可视化日志窗口</td></tr>
+    <tr><td>清理日志</td><td>清空所有日志（含文件和窗口显示）</td></tr>
+    <tr><td>查看日志文件</td><td>用记事本打开 music_log.txt</td></tr>
+    <tr><td>重新扫描设备</td><td>设备热插拔后刷新列表</td></tr>
+    <tr><td>退出</td><td>停止程序并清理资源</td></tr>
+  </table>
+
+  <h2>可自定义参数</h2>
+  <p>用记事本打开 <code>music_detector.py</code>，顶部配置区可调整：</p>
+  <table>
+    <tr><th>参数</th><th>默认值</th><th>说明</th></tr>
+    <tr><td><code>RECORD_SECONDS</code></td><td>8</td><td>每次录音时长（秒）</td></tr>
+    <tr><td><code>DETECT_INTERVAL</code></td><td>45</td><td>两次识曲间隔（秒）</td></tr>
+    <tr><td><code>SHAZAM_TIMEOUT</code></td><td>15</td><td>识曲超时（秒）</td></tr>
+  </table>
+
+  <h2>常见问题</h2>
+  <div class="note">
+    <strong>Q：内录失败？</strong><br>
+    大多数声卡支持 WASAPI 原生内录。如果自动检测失败，右键托盘 → 监听设备 → 手动选择扬声器/耳机。备选：安装 <a href="https://vb-audio.com/Cable/">VB-Cable</a> 虚拟声卡。
+  </div>
+  <div class="note">
+    <strong>Q：「复制」复制了什么？</strong><br>
+    歌曲名、歌手、专辑（如有）、识别时间、网易云直达搜索链接。
+  </div>
+  <div class="note">
+    <strong>Q：「删除」是永久的吗？</strong><br>
+    是从日志文件和窗口显示中永久删除，不可恢复。
+  </div>
+  <div class="note">
+    <strong>Q：想在其他电脑上用？</strong><br>
+    复制整个 <code>music_detector</code> 文件夹，双击 <code>启动.bat</code>。
+  </div>
+
+  <h2>技术栈</h2>
+  <p>
+    <span class="tag">Python 3.9+</span>
+    <span class="tag">shazamio</span>
+    <span class="tag">soundcard</span>
+    <span class="tag">pystray</span>
+    <span class="tag">tkinter</span>
+    <span class="tag">Pillow</span>
+  </p>
+</div>
+</body>
+</html>

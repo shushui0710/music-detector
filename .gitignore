@@ -1,0 +1,20 @@
+# Logs
+*.txt
+*.log
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Virtual environment
+.venv/
+
+# User-specific config
+device_config.json
+
+# Temp launcher files
+_launch.vbs
+
+# OS files
+Thumbs.db
+.DS_Store
