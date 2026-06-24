@@ -1,14 +1,13 @@
 """
-music_detector.py  v5.0
+music_detector.py  v5.1
 后台听歌识曲程序 - 静默运行 + 可视化日志窗口
 
-v5.0 (2026-06-24):
-  - 分离日志：runtime_log.txt（运行日志）+ music_log.txt（识曲结果）
-  - tkinter 可视化窗口，双标签页实时显示
-  - 识曲结果每条支持「复制」和「删除」
-  - 托盘菜单新增「显示日志窗口」「清理日志」
-  - ResultManager 线程安全，删除后自动重写文件
-  - queue.Queue 跨线程实时推送
+v5.1 (2026-06-24):
+  - 采样时长 8s→12s，提高单次覆盖率
+  - 检测间隔 45s→30s，缩减漏检窗口
+  - 新增失败重试：无匹配时 5s 后录新片段再试一次
+  - 区分「Shazam 无匹配」与「超时/网络错误」日志
+  - 重试用较短超时(10s)，避免过度耗时
 """
 import sys
 if sys.version_info < (3, 9):
@@ -69,10 +68,13 @@ if _missing_deps:
 # ═══════════════════════════════════════════════════════════
 # 配置
 # ═══════════════════════════════════════════════════════════
-RECORD_SECONDS      = 8
-DETECT_INTERVAL     = 45
+RECORD_SECONDS      = 12
+DETECT_INTERVAL     = 30
 SHAZAM_TIMEOUT      = 15
+SHAZAM_TIMEOUT_RETRY= 10
 RECORD_TIMEOUT      = RECORD_SECONDS + 5
+MAX_RETRIES         = 1
+RETRY_DELAY         = 5
 SAMPLE_RATE         = 44100
 CHANNELS            = 2
 RESULT_LOG_FILE     = BASE_DIR / "music_log.txt"
@@ -468,10 +470,10 @@ class MusicDetector:
         return buf.getvalue()
 
     # ── 识曲 ──
-    async def _recognize(self, wav_bytes: bytes) -> dict | None:
+    async def _recognize(self, wav_bytes: bytes, timeout: int = SHAZAM_TIMEOUT) -> dict | None:
         try:
             shazam = self._get_shazam()
-            result = await asyncio.wait_for(shazam.recognize(wav_bytes), timeout=SHAZAM_TIMEOUT)
+            result = await asyncio.wait_for(shazam.recognize(wav_bytes), timeout=timeout)
             if result and "track" in result:
                 t = result["track"]
                 secs = t.get("sections") or []
@@ -485,6 +487,8 @@ class MusicDetector:
                     "album":  alb,
                     "key":    t.get("key", ""),
                 }
+            else:
+                runtime_log.info("[无匹配] 音频未识别到歌曲")
         except asyncio.TimeoutError:
             runtime_log.info("[识曲超时]")
             await self._reset_shazam()
@@ -512,9 +516,23 @@ class MusicDetector:
             if self._stop_event.is_set(): return
             await asyncio.sleep(1)
 
+    async def _record_once(self, loop) -> bytes | None:
+        """录一次音，失败返回 None"""
+        try:
+            fut = loop.run_in_executor(self._executor, self._record_sync)
+            wav = await asyncio.wait_for(fut, timeout=RECORD_TIMEOUT)
+            return wav
+        except asyncio.TimeoutError:
+            runtime_log.info("[录音超时]")
+        except Exception as e:
+            runtime_log.info(f"[录音错误] {e}")
+        return None
+
     async def _main_async(self):
         loop = asyncio.get_running_loop()
-        runtime_log.info("开始监听系统音频…")
+        runtime_log.info(
+            f"开始监听系统音频 (每{DETECT_INTERVAL}s录音{RECORD_SECONDS}s, 最多{MAX_RETRIES}次重试)…"
+        )
         bo = BACKOFF_BASE
 
         while not self._stop_event.is_set():
@@ -522,35 +540,56 @@ class MusicDetector:
                 await loop.run_in_executor(None, self._pause_event.wait, 1.0)
                 continue
 
-            try:
-                fut = loop.run_in_executor(self._executor, self._record_sync)
-                wav = await asyncio.wait_for(fut, timeout=RECORD_TIMEOUT)
-                bo = BACKOFF_BASE
-            except asyncio.TimeoutError:
-                runtime_log.info("[录音超时]")
+            # ── 主录音 + 识曲 ──
+            wav = await self._record_once(loop)
+            if wav is None:
                 await self._sleep_interruptible(bo)
                 bo = min(bo * 2, BACKOFF_MAX)
                 self._invalidate_device()
                 continue
-            except Exception as e:
-                runtime_log.info(f"[录音错误] {e}")
-                await self._sleep_interruptible(bo)
-                bo = min(bo * 2, BACKOFF_MAX)
-                self._invalidate_device()
-                continue
+            bo = BACKOFF_BASE
 
-            if self._stop_event.is_set(): break
+            if self._stop_event.is_set():
+                del wav; break
 
             info = await self._recognize(wav)
+            del wav
+
             if info:
+                # 识别成功 → 记录（去重）
                 key = info.get("key", "")
                 if key and key != self._last_key:
                     self._record_result(info)
                     self._last_key = key
-            del wav
+            else:
+                # ── 失败重试（录新片段，不是重放同一段）──
+                for retry_i in range(MAX_RETRIES):
+                    if self._stop_event.is_set():
+                        break
+                    await asyncio.sleep(RETRY_DELAY)
+                    if self._stop_event.is_set():
+                        break
 
+                    wav_retry = await self._record_once(loop)
+                    if wav_retry is None:
+                        continue
+
+                    info_retry = await self._recognize(wav_retry, timeout=SHAZAM_TIMEOUT_RETRY)
+                    del wav_retry
+
+                    if info_retry:
+                        key_retry = info_retry.get("key", "")
+                        if key_retry and key_retry != self._last_key:
+                            self._record_result(info_retry)
+                            self._last_key = key_retry
+                            runtime_log.info(f"[重试{retry_i+1}成功]")
+                        break
+                    runtime_log.info(f"[重试{retry_i+1}/{MAX_RETRIES}失败]")
+
+            # ── 等待下一个周期 ──
             for _ in range(DETECT_INTERVAL):
-                if self._stop_event.is_set(): break
+                if self._stop_event.is_set():
+                    break
                 await asyncio.sleep(1)
 
     def _run_thread(self):
