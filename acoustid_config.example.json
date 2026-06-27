@@ -1,0 +1,5 @@
+{
+  "api_key": "你的免费API Key",
+  "_howto": "去 https://acoustid.org/login 注册 → 创建 Application → 复制 API Key → 填入上方 api_key",
+  "_rename": "复制此文件为 acoustid_config.json 并填入真实 Key"
+}

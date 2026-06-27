@@ -6,6 +6,8 @@ import os
 import sys
 import subprocess
 import shutil
+import urllib.request
+import zipfile
 from pathlib import Path
 
 
@@ -132,14 +134,34 @@ def _pip_install(python, args, label):
 
 def check_deps(python):
     """Quick check: can we import everything?"""
+    # 核心依赖（必须）
     rc, _, _ = run([str(python), "-c",
         "import shazamio,soundcard,pystray; from PIL import Image; import numpy"])
     return rc == 0
 
 
+def _check_import(python, mod_name) -> bool:
+    """Check if a Python module is importable."""
+    rc, _, _ = run([str(python), "-c", f"import {mod_name}"])
+    return rc == 0
+
+
+def check_acoustid(python) -> bool:
+    """Check if AcoustID is ready: fpcalc available + requests installed."""
+    fc = shutil.which("fpcalc")
+    if not fc:
+        fc = ROOT / "fpcalc.exe"
+        if not fc.is_file():
+            fc = None
+    if not fc:
+        return False
+    return _check_import(python, "requests")
+
+
 def install_deps(python):
     """
     Three-tier strategy: --user (conda-safe) -> normal pip -> venv (bulletproof).
+    AcoustID is set up separately as optional.
     Returns (success: bool, final_python: Path).
     """
     pkgs = ["shazamio", "soundcard", "pystray", "Pillow", "numpy"]
@@ -173,6 +195,59 @@ def install_deps(python):
 
     print(f"  {'─' * label_width}")
     return False, python
+
+
+def install_acoustid(python):
+    """
+    Install AcoustID support (completely free):
+    1. Ensure requests is installed (shazamio transitive dep, usually present)
+    2. Download fpcalc.exe portable from Chromaprint GitHub releases
+    Sets FPCALC env var so the detector finds it.
+    """
+    print(f"  {'─' * 52}")
+    log("AcoustID (free, optional) - setting up...")
+
+    # Step 1: ensure requests
+    if not _check_import(python, "requests"):
+        log("Installing requests...")
+        _pip_install(python, ["requests"], "pip install requests")
+    else:
+        log("requests already available.")
+
+    # Step 2: download fpcalc.exe
+    fpcalc_exe = ROOT / "fpcalc.exe"
+    if fpcalc_exe.is_file():
+        log("fpcalc.exe already present.")
+    else:
+        log("Downloading fpcalc.exe (Chromaprint 1.6.0, ~1.7 MB)...")
+        url = ("https://github.com/acoustid/chromaprint/releases/download/"
+               "v1.6.0/chromaprint-fpcalc-1.6.0-windows-x86_64.zip")
+        zip_path = ROOT / "_fpcalc_temp.zip"
+        try:
+            urllib.request.urlretrieve(url, str(zip_path))
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for name in zf.namelist():
+                    if name.endswith("fpcalc.exe"):
+                        with zf.open(name) as src, open(fpcalc_exe, "wb") as dst:
+                            dst.write(src.read())
+                        break
+            zip_path.unlink(missing_ok=True)
+            if fpcalc_exe.is_file():
+                log("fpcalc.exe installed successfully.")
+            else:
+                log("fpcalc.exe not found in downloaded archive.")
+                return False
+        except Exception as e:
+            zip_path.unlink(missing_ok=True)
+            log(f"Download failed: {e}")
+            print("         Manual: https://acoustid.org/chromaprint", flush=True)
+            print("         Place fpcalc.exe in the project folder.", flush=True)
+            return False
+
+    # Set FPCALC env var
+    os.environ["FPCALC"] = str(fpcalc_exe)
+    log("AcoustID setup complete!")
+    return True
 
 
 # ═══════════════════════════════════════════════════════════
@@ -237,7 +312,7 @@ def launch(python, pythonw):
 
 def main():
     print("=" * 44)
-    print("    Music Detector v5.0 - Launcher")
+    print("    Music Detector v5.3 - Launcher")
     print("=" * 44)
     print()
 
@@ -264,7 +339,13 @@ def main():
                 "  If that fails, check your network / firewall.\n"
             )
     else:
-        print("       All dependencies OK.")
+        print("       All core dependencies OK.")
+
+    # --- 2.5 Optional: AcoustID ---
+    if not check_acoustid(python):
+        install_acoustid(python)
+    else:
+        print("       AcoustID already set up.")
 
     # --- 3. Launch ---
     print("[3/3] Starting Music Detector...")

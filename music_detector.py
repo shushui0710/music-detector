@@ -1,13 +1,21 @@
 """
-music_detector.py  v5.1
-后台听歌识曲程序 - 静默运行 + 可视化日志窗口
+music_detector.py  v5.3
+后台听歌识曲程序 - 静默运行 + 可视化日志窗口 + 双引擎兜底
+
+v5.3 (2026-06-27):
+  - ACRCloud → AcoustID 替换（完全免费，开源）
+  - fpcalc 便携二进制生成指纹 + AcoustID HTTP API 查询
+  - 零额外 Pip 依赖（仅需 fpcalc.exe，launcher 自动下载）
+  - AcoustID 曲库 = MusicBrainz，与 Shazam 数据库完全互补
+  - 识曲结果标注来源 (Shazam / AcoustID)
+
+v5.2 (2026-06-27):
+  - 新增 ACRCloud 兜底引擎（已移除，不可用/付费原因）
 
 v5.1 (2026-06-24):
   - 采样时长 8s→12s，提高单次覆盖率
   - 检测间隔 45s→30s，缩减漏检窗口
   - 新增失败重试：无匹配时 5s 后录新片段再试一次
-  - 区分「Shazam 无匹配」与「超时/网络错误」日志
-  - 重试用较短超时(10s)，避免过度耗时
 """
 import sys
 if sys.version_info < (3, 9):
@@ -20,6 +28,7 @@ import concurrent.futures
 import logging
 import logging.handlers
 import os
+import subprocess               # for fpcalc
 import urllib.parse
 import io
 import wave
@@ -58,6 +67,10 @@ except ImportError: _missing_deps.append("Pillow")
 try:    from shazamio import Shazam
 except ImportError: _missing_deps.append("shazamio")
 
+# requests 用于 AcoustID HTTP API（shazamio 的依赖，通常已安装）
+try:    import requests as _requests
+except ImportError: _requests = None
+
 if _missing_deps:
     _startup_error(
         f"缺少以下 Python 依赖包：{', '.join(_missing_deps)}\n\n"
@@ -84,6 +97,8 @@ LOG_BACKUP_COUNT    = 3
 BACKOFF_BASE        = 1
 BACKOFF_MAX         = 300
 DEVICE_CONFIG_FILE  = BASE_DIR / "device_config.json"
+ACOUSTID_CONFIG_FILE = BASE_DIR / "acoustid_config.json"
+ACOUSTID_TIMEOUT    = 12  # AcoustID 单次请求超时（秒）
 
 
 # ═══════════════════════════════════════════════════════════
@@ -96,10 +111,12 @@ class ResultEntry:
     artist: str
     album: str
     netease_url: str
+    source: str = ""
 
     def to_log_line(self) -> str:
         album_part = f" | 专辑：{self.album}" if self.album else ""
-        return f"[{self.time}] 歌曲：{self.title} | 歌手：{self.artist}{album_part} | 网易云：{self.netease_url}"
+        src_part = f" | 来源：{self.source}" if self.source else ""
+        return f"[{self.time}] 歌曲：{self.title} | 歌手：{self.artist}{album_part}{src_part} | 网易云：{self.netease_url}"
 
     def to_copy_text(self) -> str:
         lines = [
@@ -109,15 +126,17 @@ class ResultEntry:
         if self.album:
             lines.append(f"专辑：{self.album}")
         lines.append(f"识别时间：{self.time}")
+        if self.source:
+            lines.append(f"识别引擎：{self.source}")
         lines.append(f"网易云搜索：{self.netease_url}")
         return "\n".join(lines)
 
 
 def _parse_result_line(line: str) -> ResultEntry | None:
-    """从日志行解析 ResultEntry，兼容旧格式"""
+    """从日志行解析 ResultEntry，兼容旧格式（无来源字段 / 旧版前缀）"""
     m = re.match(
-        r'\[(.*?)\](?:.*识曲成功 \| )?歌曲：(.+?) \| 歌手：(.+?)'
-        r'(?: \| 专辑：(.+?))? \| 网易云：(https?://\S+)',
+        r'\[(.*?)\].*?歌曲：(.+?) \| 歌手：(.+?)'
+        r'(?: \| 专辑：(.+?))?(?: \| 来源：(.+?))? \| 网易云：(https?://\S+)',
         line
     )
     if m:
@@ -126,7 +145,8 @@ def _parse_result_line(line: str) -> ResultEntry | None:
             title=m.group(2),
             artist=m.group(3),
             album=(m.group(4) or ""),
-            netease_url=m.group(5),
+            source=(m.group(5) or ""),
+            netease_url=m.group(6),
         )
     return None
 
@@ -239,7 +259,7 @@ def _setup_runtime_logger() -> logging.Logger:
     return lg
 
 runtime_log = _setup_runtime_logger()
-runtime_log.info("─── 程序启动 v5.0 ───")
+runtime_log.info("─── 程序启动 v5.3 ───")
 
 
 # ═══════════════════════════════════════════════════════════
@@ -261,6 +281,37 @@ def _save_device_pref(name: str | None):
             _json.dumps({"device": name}, ensure_ascii=False, indent=2), "utf-8")
     except Exception:
         pass
+
+def _load_acoustid_config() -> dict | None:
+    """加载 AcoustID 配置。返回 dict 或 None（不可用）"""
+    try:
+        if ACOUSTID_CONFIG_FILE.exists():
+            cfg = _json.loads(ACOUSTID_CONFIG_FILE.read_text("utf-8"))
+            apikey = (cfg.get("api_key") or "").strip()
+            if apikey:
+                return {"api_key": apikey, "timeout": ACOUSTID_TIMEOUT}
+    except Exception:
+        pass
+    return None
+
+
+def _find_fpcalc() -> Path | None:
+    """查找 fpcalc 可执行文件。优先级：env → 项目目录 → PATH"""
+    # 1. FPCALC 环境变量
+    env_p = os.environ.get("FPCALC", "")
+    if env_p and Path(env_p).is_file():
+        return Path(env_p)
+    # 2. 项目目录下
+    for name in ("fpcalc.exe", "fpcalc"):
+        p = BASE_DIR / name
+        if p.is_file():
+            return p
+    # 3. PATH
+    import shutil
+    p = shutil.which("fpcalc")
+    if p:
+        return Path(p)
+    return None
 
 def _enumerate_loopback_devices() -> list:
     try:    return list(sc.all_microphones(include_loopback=True))
@@ -329,6 +380,16 @@ def _check_loopback_device() -> bool:
 
 _check_loopback_device()
 
+# AcoustID 可用性检查
+_acoustid_config = _load_acoustid_config()
+_fpcalc_path: Path | None = _find_fpcalc() if _acoustid_config else None
+if _acoustid_config and _fpcalc_path:
+    runtime_log.info("AcoustID 兜底引擎已就绪")
+elif not _acoustid_config:
+    runtime_log.info("AcoustID 未配置 API Key (acoustid_config.json)，仅使用 Shazam")
+elif not _fpcalc_path:
+    runtime_log.info("AcoustID 未找到 fpcalc，仅使用 Shazam（运行 launcher 自动安装）")
+
 
 # ═══════════════════════════════════════════════════════════
 # 图标
@@ -355,6 +416,7 @@ class MusicDetector:
         self._thread: threading.Thread | None = None
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="recorder")
         self._shazam: Shazam | None = None
+        self._acoustid_ready: bool = bool(_acoustid_config and _fpcalc_path)
         self._last_key = ""
         self._loopback_device = None
         self._selected_device_name: str | None = _load_device_pref()
@@ -434,6 +496,118 @@ class MusicDetector:
     async def _cleanup_shazam(self):
         await self._reset_shazam()
 
+    # ── AcoustID ──
+    async def _acoustid_recognize(self, wav_bytes: bytes, loop) -> dict | None:
+        """AcoustID 识曲（fpcalc 指纹 + HTTP API），失败返回 None"""
+        if not self._acoustid_ready:
+            return None
+
+        tmp = BASE_DIR / "_acoustid_tmp.wav"
+        try:
+            tmp.write_bytes(wav_bytes)
+        except OSError:
+            return None
+
+        try:
+            # Step 1: fpcalc 生成指纹
+            try:
+                proc = await asyncio.wait_for(
+                    loop.run_in_executor(self._executor, lambda: subprocess.run(
+                        [str(_fpcalc_path), str(tmp)],
+                        capture_output=True, text=True, timeout=20,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )),
+                    timeout=22,
+                )
+            except asyncio.TimeoutError:
+                runtime_log.info("[AcoustID] fpcalc 超时")
+                return None
+
+            if proc.returncode != 0:
+                runtime_log.info(f"[AcoustID] fpcalc 错误: {proc.stderr.strip()[:100]}")
+                return None
+
+            duration = 0
+            fingerprint = ""
+            for line in proc.stdout.splitlines():
+                if line.startswith("DURATION="):
+                    try: duration = int(float(line.split("=", 1)[1]))
+                    except ValueError: pass
+                elif line.startswith("FINGERPRINT="):
+                    fingerprint = line.split("=", 1)[1].strip()
+
+            if not fingerprint:
+                runtime_log.info("[AcoustID] fpcalc 未生成指纹")
+                return None
+            if duration <= 0:
+                duration = RECORD_SECONDS
+
+            # Step 2: AcoustID HTTP API 查询
+            api_key = _acoustid_config["api_key"]
+            try:
+                resp = await asyncio.wait_for(
+                    loop.run_in_executor(self._executor, lambda: _requests.get(
+                        "https://api.acoustid.org/v2/lookup",
+                        params={
+                            "client": api_key,
+                            "meta": "recordings+releasegroups+compress",
+                            "duration": duration,
+                            "fingerprint": fingerprint,
+                        },
+                        timeout=ACOUSTID_TIMEOUT,
+                    )),
+                    timeout=ACOUSTID_TIMEOUT + 3,
+                )
+            except asyncio.TimeoutError:
+                runtime_log.info("[AcoustID] API 超时")
+                return None
+            except Exception as e:
+                runtime_log.info(f"[AcoustID] API 请求失败: {e}")
+                return None
+
+            if resp.status_code != 200:
+                runtime_log.info(f"[AcoustID] HTTP {resp.status_code}")
+                return None
+
+            try:
+                data = resp.json()
+            except Exception as e:
+                runtime_log.info(f"[AcoustID] JSON 解析失败: {e}")
+                return None
+
+            if data.get("status") != "ok" or not data.get("results"):
+                runtime_log.info("[AcoustID] 无匹配结果")
+                return None
+
+            best = data["results"][0]
+            recordings = best.get("recordings", [])
+            if not recordings:
+                runtime_log.info("[AcoustID] 无录音匹配")
+                return None
+
+            rec = recordings[0]
+            title = rec.get("title", "未知") or "未知"
+            artists = rec.get("artists", [])
+            if artists:
+                artist = artists[0].get("name", "未知") or "未知"
+            else:
+                artist = "未知"
+            album = ""
+            rg = rec.get("releasegroups", [])
+            if rg:
+                album = rg[0].get("title", "") or ""
+
+            ac_id = best.get("id", "")
+            key = f"acoustid:{ac_id}" if ac_id else ""
+
+            runtime_log.info(f"[AcoustID 命中] {artist} - {title}")
+            return {
+                "title": title, "artist": artist, "album": album,
+                "key": key, "source": "AcoustID",
+            }
+        finally:
+            tmp.unlink(missing_ok=True)
+
     # ── 设备查找 ──
     def _find_loopback(self):
         if self._loopback_device is not None:
@@ -469,8 +643,8 @@ class MusicDetector:
             wf.writeframes(clipped.tobytes())
         return buf.getvalue()
 
-    # ── 识曲 ──
-    async def _recognize(self, wav_bytes: bytes, timeout: int = SHAZAM_TIMEOUT) -> dict | None:
+    # ── 识曲（Shazam 主引擎）──
+    async def _recognize_shazam(self, wav_bytes: bytes, timeout: int = SHAZAM_TIMEOUT) -> dict | None:
         try:
             shazam = self._get_shazam()
             result = await asyncio.wait_for(shazam.recognize(wav_bytes), timeout=timeout)
@@ -486,26 +660,37 @@ class MusicDetector:
                     "artist": t.get("subtitle", "未知"),
                     "album":  alb,
                     "key":    t.get("key", ""),
+                    "source": "Shazam",
                 }
             else:
-                runtime_log.info("[无匹配] 音频未识别到歌曲")
+                runtime_log.info("[Shazam 无匹配] 音频未识别到歌曲")
         except asyncio.TimeoutError:
-            runtime_log.info("[识曲超时]")
+            runtime_log.info("[Shazam 超时]")
             await self._reset_shazam()
         except Exception as e:
-            runtime_log.info(f"[识曲错误] {e}")
+            runtime_log.info(f"[Shazam 错误] {e}")
             await self._reset_shazam()
         return None
+
+    # ── 双引擎识曲（Shazam → AcoustID 兜底）──
+    async def _recognize_with_fallback(self, wav_bytes: bytes, loop, timeout: int = SHAZAM_TIMEOUT) -> dict | None:
+        """先走 Shazam，失败则走 AcoustID"""
+        info = await self._recognize_shazam(wav_bytes, timeout)
+        if info:
+            return info
+        info = await self._acoustid_recognize(wav_bytes, loop)
+        return info
 
     # ── 记录结果 ──
     def _record_result(self, info: dict):
         title  = info.get("title", "未知")
         artist = info.get("artist", "未知")
         album  = info.get("album", "")
+        source = info.get("source", "")
         q = urllib.parse.quote(f"{artist} {title}")
         url = f"https://music.163.com/#/search/m/?s={q}&type=1"
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        entry = ResultEntry(time=now, title=title, artist=artist, album=album, netease_url=url)
+        entry = ResultEntry(time=now, title=title, artist=artist, album=album, netease_url=url, source=source)
         global _result_manager
         if _result_manager:
             _result_manager.add(entry)
@@ -531,7 +716,8 @@ class MusicDetector:
     async def _main_async(self):
         loop = asyncio.get_running_loop()
         runtime_log.info(
-            f"开始监听系统音频 (每{DETECT_INTERVAL}s录音{RECORD_SECONDS}s, 最多{MAX_RETRIES}次重试)…"
+            f"开始监听系统音频 (每{DETECT_INTERVAL}s录音{RECORD_SECONDS}s, "
+            f"引擎: Shazam + AcoustID兜底, 最多{MAX_RETRIES}次重试)…"
         )
         bo = BACKOFF_BASE
 
@@ -552,15 +738,17 @@ class MusicDetector:
             if self._stop_event.is_set():
                 del wav; break
 
-            info = await self._recognize(wav)
+            info = await self._recognize_with_fallback(wav, loop)
             del wav
 
             if info:
                 # 识别成功 → 记录（去重）
                 key = info.get("key", "")
+                src = info.get("source", "?")
                 if key and key != self._last_key:
                     self._record_result(info)
                     self._last_key = key
+                    runtime_log.info(f"[{src}] 识别成功: {info.get('artist')} - {info.get('title')}")
             else:
                 # ── 失败重试（录新片段，不是重放同一段）──
                 for retry_i in range(MAX_RETRIES):
@@ -574,7 +762,8 @@ class MusicDetector:
                     if wav_retry is None:
                         continue
 
-                    info_retry = await self._recognize(wav_retry, timeout=SHAZAM_TIMEOUT_RETRY)
+                    info_retry = await self._recognize_with_fallback(
+                        wav_retry, loop, timeout=SHAZAM_TIMEOUT_RETRY)
                     del wav_retry
 
                     if info_retry:
@@ -582,7 +771,8 @@ class MusicDetector:
                         if key_retry and key_retry != self._last_key:
                             self._record_result(info_retry)
                             self._last_key = key_retry
-                            runtime_log.info(f"[重试{retry_i+1}成功]")
+                            src_r = info_retry.get("source", "?")
+                            runtime_log.info(f"[重试{retry_i+1}成功 via {src_r}]")
                         break
                     runtime_log.info(f"[重试{retry_i+1}/{MAX_RETRIES}失败]")
 

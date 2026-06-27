@@ -11,6 +11,14 @@ __pycache__/
 
 # User-specific config
 device_config.json
+acr_config.json
+acoustid_config.json
+
+# AcoustID portable binary
+fpcalc.exe
+
+# AcoustID temp files
+_acoustid_tmp.wav
 
 # Temp launcher files
 _launch.vbs
